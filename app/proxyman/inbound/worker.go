@@ -2,6 +2,7 @@ package inbound
 
 import (
 	"context"
+	gonet "net"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -59,10 +60,50 @@ func getTProxyType(s *internet.MemoryStreamConfig) internet.SocketConfig_TProxyM
 	return s.SocketSettings.Tproxy
 }
 
+type rawConnProvider interface {
+	Raw() gonet.Conn
+}
+
+type netConnProvider interface {
+	NetConn() gonet.Conn
+}
+
+func isWildcardLocalAddr(addr gonet.Addr) bool {
+	switch a := addr.(type) {
+	case *gonet.TCPAddr:
+		return a == nil || a.Port == 0 || a.IP == nil || a.IP.IsUnspecified()
+	case *gonet.UDPAddr:
+		return a == nil || a.Port == 0 || a.IP == nil || a.IP.IsUnspecified()
+	default:
+		return addr == nil
+	}
+}
+
+func normalizeInboundLocalAddr(conn stat.Connection) gonet.Addr {
+	current := gonet.Conn(conn)
+	localAddr := current.LocalAddr()
+	for depth := 0; isWildcardLocalAddr(localAddr) && depth < 8; depth++ {
+		var next gonet.Conn
+		switch c := any(current).(type) {
+		case netConnProvider:
+			next = c.NetConn()
+		case rawConnProvider:
+			next = c.Raw()
+		}
+		if next == nil || next == current {
+			break
+		}
+		current = next
+		localAddr = current.LocalAddr()
+	}
+	return localAddr
+}
+
 func (w *tcpWorker) callback(conn stat.Connection) {
 	ctx, cancel := context.WithCancel(w.ctx)
 	sid := session.NewID()
 	ctx = c.ContextWithID(ctx, sid)
+	localAddr := normalizeInboundLocalAddr(conn)
 
 	outbounds := []*session.Outbound{{}}
 	if w.recvOrigDest {
@@ -111,7 +152,7 @@ func (w *tcpWorker) callback(conn stat.Connection) {
 	}
 	ctx = session.ContextWithInbound(ctx, &session.Inbound{
 		Source:  net.DestinationFromAddr(conn.RemoteAddr()),
-		Local:   net.DestinationFromAddr(conn.LocalAddr()),
+		Local:   net.DestinationFromAddr(localAddr),
 		Gateway: net.TCPDestination(w.address, w.port),
 		Tag:     w.tag,
 		Conn:    conn,
